@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""mentat-triage — the engine email triage tier.
+
+The INBOUND counterpart to bin/mentat-send. Reads the inbox and surfaces what deserves attention,
+so serious email activity doesn't let something important slip — WITHOUT ingesting message bodies.
+
+Privacy by construction: this tool authorizes with the **gmail.metadata** scope, which Google makes
+*incapable* of fetching message bodies (format='full'/'raw' are refused; the `q` search param is also
+disallowed under this scope). So the triage tier literally cannot read or exfiltrate content — only
+headers (From/Subject/Date), labels, and Gmail's own categories/importance. Body reading is a SEPARATE,
+gated tier (bin/mentat-read, gmail.readonly, on-demand + denylist + consent, default-OFF).
+
+Auth mirrors bin/mentat-send: OAuth client ($MENTAT_SECRETS_DIR/credentials.json) with its OWN token
+($MENTAT_SECRETS_DIR/token-gmail-metadata.json), independently scoped + revocable.
+
+Ranking uses metadata signals only:
+  - known contact?  sender matches an email (or org domain) in tree/3-resources/people/
+  - Gmail IMPORTANT label · UNREAD · category (Primary/Promotions/Social/Updates/Forums)
+Productization: people-refs / paths read from the tree, nothing hardcoded.
+
+Run:  .venv/bin/python bin/mentat-triage auth                 # one-time consent (metadata scope)
+      .venv/bin/python bin/mentat-triage digest [--max N] [--days D]
+"""
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timezone
+from email.utils import parseaddr
+from pathlib import Path
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+
+# metadata = headers/labels only; Google refuses bodies on this scope (privacy enforced by Google).
+SCOPES = ["https://www.googleapis.com/auth/gmail.metadata"]
+
+CLONE_ROOT = Path(__file__).resolve().parents[1]
+TREE = CLONE_ROOT / "tree"
+PEOPLE = TREE / "3-resources" / "people"
+
+_secrets = os.environ.get("MENTAT_SECRETS_DIR")
+if not _secrets:
+    raise SystemExit("Set MENTAT_SECRETS_DIR to your local secrets dir before running.")
+SECRETS = Path(_secrets).expanduser()
+CREDS = SECRETS / "credentials.json"
+TOKEN = SECRETS / "token-gmail-metadata.json"   # own token, separate from send/other tokens
+
+_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
+_CATEGORIES = {
+    "CATEGORY_PERSONAL": "Primary", "CATEGORY_PROMOTIONS": "Promotions",
+    "CATEGORY_SOCIAL": "Social", "CATEGORY_UPDATES": "Updates", "CATEGORY_FORUMS": "Forums",
+}
+
+
+def get_service():
+    creds = None
+    if TOKEN.exists():
+        granted = set(json.loads(TOKEN.read_text()).get("scopes") or [])
+        if set(SCOPES).issubset(granted):
+            creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDS.exists():
+                raise SystemExit(f"Missing credentials.json at {CREDS}")
+            flow = InstalledAppFlow.from_client_secrets_file(str(CREDS), SCOPES)
+            creds = flow.run_local_server(port=0)  # one-time browser consent
+        TOKEN.write_text(creds.to_json())
+    return build("gmail", "v1", credentials=creds)
+
+
+def known_contacts():
+    """Map lowercased email → display name, and a set of known org domains, from tree/3-resources/people/."""
+    by_email, domains = {}, set()
+    if not PEOPLE.exists():
+        return by_email, domains
+    for path in sorted(PEOPLE.glob("*.md")):
+        text = path.read_text()
+        m = re.search(r"^#\s+(.+)$", text, re.M)
+        name = m.group(1).strip() if m else path.stem.replace("-", " ").title()
+        for email in _EMAIL_RE.findall(text):
+            email = email.lower()
+            by_email[email] = name
+            dom = email.split("@", 1)[1]
+            if not dom.endswith(("gmail.com", "googlemail.com", "outlook.com", "hotmail.com",
+                                 "yahoo.com", "icloud.com", "proton.me")):
+                domains.add(dom)  # personal-mail domains aren't an "org" signal
+    return by_email, domains
+
+
+def header(msg, name):
+    for h in msg.get("payload", {}).get("headers", []):
+        if h["name"].lower() == name.lower():
+            return h["value"]
+    return ""
+
+
+def cmd_auth(args):
+    get_service()
+    print(f"Authorized. Token at {TOKEN} (scope: gmail.metadata — cannot read bodies).")
+
+
+def cmd_digest(args):
+    service = get_service()
+    by_email, domains = known_contacts()
+
+    listing = service.users().messages().list(
+        userId="me", labelIds=["INBOX"], maxResults=args.max).execute()
+    ids = [m["id"] for m in listing.get("messages", [])]
+
+    cutoff_ms = None
+    if args.days:
+        cutoff_ms = (datetime.now(timezone.utc).timestamp() - args.days * 86400) * 1000
+
+    rows = []
+    for mid in ids:
+        msg = service.users().messages().get(
+            userId="me", id=mid, format="metadata",
+            metadataHeaders=["From", "Subject", "Date"]).execute()
+        internal = int(msg.get("internalDate", 0))
+        if cutoff_ms and internal < cutoff_ms:
+            continue
+        labels = set(msg.get("labelIds", []))
+        name, email = parseaddr(header(msg, "From"))
+        email = email.lower()
+        category = next((v for k, v in _CATEGORIES.items() if k in labels), "Primary")
+        # Named-contact attribution is EXACT-email only. Domain matching would falsely tag every
+        # gmail.com sender as whichever known contact happens to use gmail — handled via `org` below,
+        # which already excludes freemail domains.
+        contact = by_email.get(email)
+        org = ("@" in email) and (email.split("@", 1)[1] in domains)
+        rows.append({
+            "id": mid,
+            "date": datetime.fromtimestamp(internal / 1000, timezone.utc),
+            "from_name": name or email, "email": email, "subject": header(msg, "Subject") or "(no subject)",
+            "unread": "UNREAD" in labels, "important": "IMPORTANT" in labels,
+            "category": category, "contact": contact, "org": org,
+        })
+
+    attention, primary, cat_counts = [], [], {}
+    for r in rows:
+        if r["category"] != "Primary":
+            cat_counts[r["category"]] = cat_counts.get(r["category"], 0) + 1
+            continue
+        if r["contact"] or r["important"] or r["org"]:
+            attention.append(r)
+        else:
+            primary.append(r)
+    # unread first, then most recent
+    keyf = lambda r: (not r["unread"], -r["date"].timestamp())
+    attention.sort(key=keyf)
+    primary.sort(key=keyf)
+
+    def line(r):
+        flags = []
+        if r["unread"]:
+            flags.append("unread")
+        if r["contact"]:
+            flags.append(f"known: {r['contact']}")
+        elif r["org"]:
+            flags.append("known org")
+        if r["important"]:
+            flags.append("Gmail★")
+        tag = f"  ({' · '.join(flags)})" if flags else ""
+        d = r["date"].astimezone().strftime("%m-%d %H:%M")
+        return f"  {r['id'][:6]}  {d}  {r['from_name'][:26]:<26} {r['subject'][:48]}{tag}"
+
+    win = f"last {args.days}d" if args.days else f"latest {len(rows)}"
+    print(f"Inbox triage — {len(rows)} INBOX messages ({win}, metadata only, no bodies read)\n")
+    print(f"🔴 Deserves attention ({len(attention)})")
+    print("\n".join(line(r) for r in attention) or "  —")
+    print(f"\n📨 Primary, other ({len(primary)})")
+    print("\n".join(line(r) for r in primary) or "  —")
+    if cat_counts:
+        print("\n🗂  Categorized: " + " · ".join(f"{k} {v}" for k, v in sorted(cat_counts.items())))
+    print("\n(Bodies not read — gmail.metadata scope. Open one with: bin/mentat-read <ref>  — the 6-char id.)")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Email triage tier (metadata-only, privacy by scope).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("auth", help="one-time OAuth consent → token-gmail-metadata.json").set_defaults(fn=cmd_auth)
+    d = sub.add_parser("digest", help="ranked attention digest of the inbox")
+    d.add_argument("--max", type=int, default=40, help="max INBOX messages to scan (default 40)")
+    d.add_argument("--days", type=int, help="only messages newer than D days")
+    d.set_defaults(fn=cmd_digest)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

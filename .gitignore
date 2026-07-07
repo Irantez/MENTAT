@@ -1,0 +1,15 @@
+# Secrets never live in the repo. The only in-repo secrets touch is the TEMPORARY ./secrets/
+# setup dir (move out to $MENTAT_SECRETS_DIR, then it's gone). Belt-and-suspenders: ignore it.
+/secrets/
+secrets/
+
+# Never commit a filled env (the .example template is fine, it's the shape only).
+secrets.template/env
+secrets.template/**/env
+**/clients/**/env
+**/clients/**/meta.md
+
+# Python venv for the engine bin/ tools (built by install.sh from requirements.txt).
+/.venv/
+__pycache__/
+*.pyc

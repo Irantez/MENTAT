@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""mentat-read — the GATED body-read tier.
+
+The on-demand counterpart to bin/mentat-triage. Where triage is body-incapable by scope, this tool
+CAN read a message body — so it is gated, because reading a body sends its content to the model
+(leaves the machine → the model provider).
+
+DEFAULT-OFF: this tier is disabled unless `toggles.email_read_enabled: true` in mentat.config.yml.
+Reading message bodies sends content to the model; NDA-covered bodies need a commercial + zero-data-
+retention (ZDR) arrangement first. Until that's in place, leave the toggle false (triage + send are
+safe and stay enabled).
+
+Privacy posture: unlike the metadata tier (where Google enforces no-body-access), this tier's safety is
+the POLICY GATE in tree/3-resources/email-read-policy.md, enforced here before any body is fetched:
+  - denied (label/sender/domain)  → refuse, no override (deny always wins)
+  - allow-listed (sender/domain/thread) → read freely; the operator's manually-curated STANDING approval
+  - everything else               → requires EXPLICIT per-read approval (--confirm). No body is read
+                                    automatically — not even consented clients; approve each one
+                                    individually. The consent list only tunes the warning (consented
+                                    client vs unknown third party) and marks who is *eligible*.
+                                    (Deliberately strict while ZDR is not yet in place; may relax.)
+
+Auth mirrors the other tools: OAuth client ($MENTAT_SECRETS_DIR/credentials.json) with its OWN
+token ($MENTAT_SECRETS_DIR/token-gmail-readonly.json), independently scoped + revocable.
+
+Run:  .venv/bin/python bin/mentat-read auth
+      .venv/bin/python bin/mentat-read <ref> [--confirm]      # ref = the 6-char id from triage (or full)
+"""
+import argparse
+import base64
+import json
+import os
+import re
+from email.utils import parseaddr
+from pathlib import Path
+
+import yaml
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+
+SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+
+CLONE_ROOT = Path(__file__).resolve().parents[1]
+TREE = CLONE_ROOT / "tree"
+POLICY = TREE / "3-resources" / "email-read-policy.md"
+CONFIG = CLONE_ROOT / "mentat.config.yml"
+
+_secrets = os.environ.get("MENTAT_SECRETS_DIR")
+if not _secrets:
+    raise SystemExit("Set MENTAT_SECRETS_DIR to your local secrets dir before running.")
+SECRETS = Path(_secrets).expanduser()
+CREDS = SECRETS / "credentials.json"
+TOKEN = SECRETS / "token-gmail-readonly.json"
+
+
+def require_read_enabled():
+    """The body-read tier is OFF by default — content leaves the machine to the model, so it stays
+    disabled until the operator opts in (and has a commercial/ZDR arrangement)."""
+    if not CONFIG.exists():
+        raise SystemExit(f"Missing mentat.config.yml at {CONFIG} — cannot check the read toggle.")
+    cfg = yaml.safe_load(CONFIG.read_text()) or {}
+    if not (cfg.get("toggles") or {}).get("email_read_enabled"):
+        raise SystemExit(
+            "⛔ The email body-read tier is DISABLED (toggles.email_read_enabled: false).\n"
+            "  Reading a message body sends its content to the model. NDA-covered mail needs a\n"
+            "  commercial + zero-data-retention (ZDR) arrangement first. Enable it deliberately by\n"
+            "  setting toggles.email_read_enabled: true in mentat.config.yml once that's in place.\n"
+            "  (Triage — bin/mentat-triage, metadata only — and send stay enabled.)")
+
+
+def get_service():
+    creds = None
+    if TOKEN.exists():
+        granted = set(json.loads(TOKEN.read_text()).get("scopes") or [])
+        if set(SCOPES).issubset(granted):
+            creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDS.exists():
+                raise SystemExit(f"Missing credentials.json at {CREDS}")
+            flow = InstalledAppFlow.from_client_secrets_file(str(CREDS), SCOPES)
+            creds = flow.run_local_server(port=0)
+        TOKEN.write_text(creds.to_json())
+    return build("gmail", "v1", credentials=creds)
+
+
+def load_policy():
+    """Parse the frontmatter of email-read-policy.md into sets of lowercased entries."""
+    pol = {"deny_labels": set(), "deny_domains": set(), "deny_senders": set(),
+           "allow_senders": set(), "allow_domains": set(), "allow_threads": set(),
+           "consent_domains": set(), "consent_senders": set()}
+    if not POLICY.exists():
+        return pol
+    text = POLICY.read_text()
+    if text.startswith("---"):
+        fm = text.split("---", 2)[1]
+        for line in fm.strip().splitlines():
+            if ":" not in line or line.strip().startswith("#"):
+                continue
+            k, v = line.split(":", 1)
+            k = k.strip()
+            if k in pol:
+                pol[k] = {x.strip().lower() for x in v.split(",") if x.strip()}
+    return pol
+
+
+def header(msg, name):
+    for h in msg.get("payload", {}).get("headers", []):
+        if h["name"].lower() == name.lower():
+            return h["value"]
+    return ""
+
+
+def resolve_ref(service, ref):
+    """A full gmail id, or a 6+ char prefix matched against current INBOX ids."""
+    if len(ref) >= 16:
+        return ref
+    ids = [m["id"] for m in service.users().messages().list(
+        userId="me", labelIds=["INBOX"], maxResults=100).execute().get("messages", [])]
+    hits = [i for i in ids if i.startswith(ref)]
+    if not hits:
+        raise SystemExit(f"No INBOX message id starts with '{ref}'. Run mentat-triage digest for refs.")
+    if len(hits) > 1:
+        raise SystemExit(f"Ambiguous ref '{ref}' ({len(hits)} matches) — use more characters.")
+    return hits[0]
+
+
+def extract_body(payload):
+    """Walk the MIME tree; prefer text/plain, fall back to a crude text/html strip."""
+    def walk(part, want):
+        if part.get("mimeType") == want and part.get("body", {}).get("data"):
+            return base64.urlsafe_b64decode(part["body"]["data"]).decode("utf-8", "replace")
+        for sub in part.get("parts", []) or []:
+            got = walk(sub, want)
+            if got:
+                return got
+        return None
+    text = walk(payload, "text/plain")
+    if text:
+        return text, False
+    html = walk(payload, "text/html")
+    if html:
+        return re.sub(r"<[^>]+>", "", re.sub(r"(?is)<(script|style).*?</\1>", "", html)), True
+    return "(no readable text/plain or text/html part)", False
+
+
+def cmd_auth(args):
+    require_read_enabled()
+    get_service()
+    print(f"Authorized. Token at {TOKEN} (scope: gmail.readonly — CAN read bodies; policy-gated).")
+
+
+def cmd_read(args):
+    require_read_enabled()
+    service = get_service()
+    pol = load_policy()
+    mid = resolve_ref(service, args.ref)
+
+    meta = service.users().messages().get(
+        userId="me", id=mid, format="metadata",
+        metadataHeaders=["From", "Subject", "Date"]).execute()
+    _, email = parseaddr(header(meta, "From"))
+    email = email.lower()
+    domain = email.split("@", 1)[1] if "@" in email else ""
+
+    # Map label ids → names for deny_labels matching.
+    label_names = set()
+    if pol["deny_labels"]:
+        idmap = {l["id"]: l["name"].lower() for l in
+                 service.users().labels().list(userId="me").execute().get("labels", [])}
+        label_names = {idmap.get(lid, "") for lid in meta.get("labelIds", [])}
+
+    # --- the gate ---
+    denied = (label_names & pol["deny_labels"]) or (email in pol["deny_senders"]) \
+        or (domain in pol["deny_domains"])
+    if denied:
+        why = (label_names & pol["deny_labels"]) or {email} & pol["deny_senders"] or {domain}
+        raise SystemExit(f"⛔ REFUSED to read {mid[:6]} — denylisted ({', '.join(why)}). No override.")
+
+    thread_id = meta.get("threadId", "")
+    # Manually-curated allow-list = STANDING approval for these senders/domains/threads → read
+    # without per-message --confirm. (Deny already excluded above and always wins over allow.)
+    allowed = email in pol["allow_senders"] or domain in pol["allow_domains"] \
+        or thread_id in pol["allow_threads"]
+    consented = email in pol["consent_senders"] or domain in pol["consent_domains"]
+
+    # Anything not allow-listed needs explicit per-read approval — consented clients included.
+    if not allowed and not args.confirm:
+        who = "consented client" if consented else "UNKNOWN third party (not consented)"
+        extra = "" if consented else (
+            "\n  Not on the consent list — this is NDA-sensitive: reading sends it to the model while\n"
+            "  commercial-terms/ZDR is not yet in place. Approve only if you must.")
+        raise SystemExit(
+            f"⏸ Body read needs your explicit approval. Sender: {email} — {who}.\n"
+            f"  Reading sends this body to the model (+ possibly a local plaintext copy in the agent dir).\n"
+            f"  Approve THIS read by re-running with --confirm, or add the sender/thread to the\n"
+            f"  allow-list in tree/3-resources/email-read-policy.md for standing approval.{extra}")
+
+    full = service.users().messages().get(userId="me", id=mid, format="full").execute()
+    body, from_html = extract_body(full.get("payload", {}))
+    gate = ("allow-listed (standing approval)" if allowed else
+            "approved · consented client" if consented else "approved · unknown third party")
+    print(f"From:    {header(meta, 'From')}")
+    print(f"Subject: {header(meta, 'Subject')}")
+    print(f"Date:    {header(meta, 'Date')}")
+    print(f"Thread:  {thread_id}   (add to allow_threads for standing approval of this thread)")
+    print(f"Gate:    {gate}{'  · body derived from HTML' if from_html else ''}")
+    print("-" * 60)
+    print(body.strip())
+
+
+def main():
+    p = argparse.ArgumentParser(description="Gated email body reader (policy-enforced, default-off).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("auth", help="one-time OAuth consent → token-gmail-readonly.json").set_defaults(fn=cmd_auth)
+    r = sub.add_parser("read", help="read one message body (policy-gated)")
+    r.add_argument("ref", help="6-char ref from triage, or full gmail message id")
+    r.add_argument("--confirm", action="store_true", help="deliberately read an unknown third party")
+    r.set_defaults(fn=cmd_read)
+    # allow bare `mentat-read <ref>` as shorthand for `read <ref>`
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] not in ("auth", "read", "-h", "--help"):
+        sys.argv.insert(1, "read")
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

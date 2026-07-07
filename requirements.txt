@@ -1,0 +1,5 @@
+# Python deps for the engine bin/ tools (the email layer: mentat-send/triage/read/act).
+# Installed into .venv by install.sh; run the tools as .venv/bin/python bin/<tool>.
+google-api-python-client
+google-auth-oauthlib
+PyYAML

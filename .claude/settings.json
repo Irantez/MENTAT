@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{ printf '# nav/INDEX.md — repo geography map (auto-loaded each session). Consult THIS before guessing any path; grow it when a location was non-obvious.\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/nav/INDEX.md\"; } 2>/dev/null",
+            "statusMessage": "Loading nav/ geography index"
+          }
+        ]
+      }
+    ]
+  }
+}

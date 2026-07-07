@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""mentat-act — the email ACT tier.
+
+The third verb of the engine email layer: triage (see, gmail.metadata) → read (bodies, gmail.readonly,
+gated) → act (this, gmail.modify). Lets triage actually *do* something — archive, mark read, label,
+trash — instead of only reporting.
+
+This tool only changes mailbox STATE (labels / INBOX membership / read flag); it never fetches a body,
+so it adds no content exposure beyond the metadata tier. All actions are reversible (archive/label are
+non-destructive; trash is recoverable ~30 days). Permanent delete is intentionally NOT supported (would
+need the full mail scope).
+
+DEFAULT-OFF: gated behind `toggles.email_read_enabled` in mentat.config.yml — the same opt-in that
+governs the body-read tier. It ships disabled; enable it deliberately (see bin/mentat-read).
+
+Auth: own token ($MENTAT_SECRETS_DIR/token-gmail-modify.json), scope gmail.modify — isolated from
+the metadata/readonly/compose tokens, independently revocable.
+
+Run:  .venv/bin/python bin/mentat-act auth
+      .venv/bin/python bin/mentat-act archive <ref> [--dry-run]   # remove from INBOX
+      .venv/bin/python bin/mentat-act read    <ref> [--dry-run]   # mark as read
+      .venv/bin/python bin/mentat-act label   <ref> <name> [--dry-run]   # add label (created if new)
+      .venv/bin/python bin/mentat-act trash   <ref> [--dry-run]   # move to Trash (recoverable)
+  ref = the 6-char id from `mentat-triage digest`, or a full gmail message id.
+"""
+import argparse
+import json
+import os
+from email.utils import parseaddr
+from pathlib import Path
+
+import yaml
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+
+CLONE_ROOT = Path(__file__).resolve().parents[1]
+CONFIG = CLONE_ROOT / "mentat.config.yml"
+
+_secrets = os.environ.get("MENTAT_SECRETS_DIR")
+if not _secrets:
+    raise SystemExit("Set MENTAT_SECRETS_DIR to your local secrets dir before running.")
+SECRETS = Path(_secrets).expanduser()
+CREDS = SECRETS / "credentials.json"
+TOKEN = SECRETS / "token-gmail-modify.json"
+
+
+def require_act_enabled():
+    """The act tier is OFF by default — gated by the same opt-in as the body-read tier."""
+    if not CONFIG.exists():
+        raise SystemExit(f"Missing mentat.config.yml at {CONFIG} — cannot check the act toggle.")
+    cfg = yaml.safe_load(CONFIG.read_text()) or {}
+    if not (cfg.get("toggles") or {}).get("email_read_enabled"):
+        raise SystemExit(
+            "⛔ The email act tier is DISABLED (toggles.email_read_enabled: false).\n"
+            "  It ships off alongside the body-read tier; enable it deliberately by setting\n"
+            "  toggles.email_read_enabled: true in mentat.config.yml. (Triage + send stay enabled.)")
+
+
+def get_service():
+    creds = None
+    if TOKEN.exists():
+        granted = set(json.loads(TOKEN.read_text()).get("scopes") or [])
+        if set(SCOPES).issubset(granted):
+            creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDS.exists():
+                raise SystemExit(f"Missing credentials.json at {CREDS}")
+            flow = InstalledAppFlow.from_client_secrets_file(str(CREDS), SCOPES)
+            creds = flow.run_local_server(port=0)
+        TOKEN.write_text(creds.to_json())
+    return build("gmail", "v1", credentials=creds)
+
+
+def resolve_ref(service, ref):
+    """A full gmail id, or a 6+ char prefix matched against current INBOX ids."""
+    if len(ref) >= 16:
+        return ref
+    ids = [m["id"] for m in service.users().messages().list(
+        userId="me", labelIds=["INBOX"], maxResults=100).execute().get("messages", [])]
+    hits = [i for i in ids if i.startswith(ref)]
+    if not hits:
+        raise SystemExit(f"No INBOX message id starts with '{ref}'. Run mentat-triage digest for refs.")
+    if len(hits) > 1:
+        raise SystemExit(f"Ambiguous ref '{ref}' ({len(hits)} matches) — use more characters.")
+    return hits[0]
+
+
+def describe(service, mid):
+    """One-line description from metadata, so dry-run/confirmation shows what's being acted on."""
+    m = service.users().messages().get(
+        userId="me", id=mid, format="metadata", metadataHeaders=["From", "Subject"]).execute()
+    h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
+    name, _ = parseaddr(h.get("from", ""))
+    return f"{mid[:6]}  {(name or h.get('from',''))[:26]:<26} {h.get('subject','(no subject)')[:48]}"
+
+
+def label_id(service, name):
+    """Find a user label id by name (case-insensitive); create it if absent."""
+    labels = service.users().labels().list(userId="me").execute().get("labels", [])
+    for l in labels:
+        if l["name"].lower() == name.lower():
+            return l["id"]
+    created = service.users().labels().create(userId="me", body={"name": name}).execute()
+    print(f"  (created new label '{name}')")
+    return created["id"]
+
+
+def cmd_auth(args):
+    require_act_enabled()
+    get_service()
+    print(f"Authorized. Token at {TOKEN} (scope: gmail.modify — labels/archive/state, no body fetch).")
+
+
+def cmd_archive(args):
+    _modify(args, removeLabelIds=["INBOX"], verb="archive (remove from INBOX)")
+
+
+def cmd_read(args):
+    _modify(args, removeLabelIds=["UNREAD"], verb="mark as read")
+
+
+def cmd_trash(args):
+    require_act_enabled()
+    service = get_service()
+    mid = resolve_ref(service, args.ref)
+    print(f"trash → {describe(service, mid)}")
+    if args.dry_run:
+        print("  (dry-run — not moved)")
+        return
+    service.users().messages().trash(userId="me", id=mid).execute()
+    print("  ✔ moved to Trash (recoverable ~30 days)")
+
+
+def cmd_label(args):
+    require_act_enabled()
+    service = get_service()
+    mid = resolve_ref(service, args.ref)
+    print(f"label '{args.name}' → {describe(service, mid)}")
+    if args.dry_run:
+        print("  (dry-run — not labeled)")
+        return
+    lid = label_id(service, args.name)
+    service.users().messages().modify(userId="me", id=mid, body={"addLabelIds": [lid]}).execute()
+    print(f"  ✔ labeled '{args.name}'")
+
+
+def _modify(args, removeLabelIds=None, addLabelIds=None, verb=""):
+    require_act_enabled()
+    service = get_service()
+    mid = resolve_ref(service, args.ref)
+    print(f"{verb} → {describe(service, mid)}")
+    if args.dry_run:
+        print("  (dry-run — no change)")
+        return
+    body = {}
+    if addLabelIds:
+        body["addLabelIds"] = addLabelIds
+    if removeLabelIds:
+        body["removeLabelIds"] = removeLabelIds
+    service.users().messages().modify(userId="me", id=mid, body=body).execute()
+    print("  ✔ done")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Email act tier (labels/archive/state; reversible; default-off).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("auth", help="one-time OAuth consent → token-gmail-modify.json").set_defaults(fn=cmd_auth)
+    for name, fn, helptext in [
+        ("archive", cmd_archive, "remove a message from INBOX"),
+        ("read", cmd_read, "mark a message as read"),
+        ("trash", cmd_trash, "move a message to Trash (recoverable)"),
+    ]:
+        s = sub.add_parser(name, help=helptext)
+        s.add_argument("ref", help="6-char ref from triage, or full gmail message id")
+        s.add_argument("--dry-run", action="store_true", help="show the target, change nothing")
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("label", help="add a label to a message (created if new)")
+    s.add_argument("ref", help="6-char ref from triage, or full gmail message id")
+    s.add_argument("name", help="label name to add")
+    s.add_argument("--dry-run", action="store_true", help="show the target, change nothing")
+    s.set_defaults(fn=cmd_label)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

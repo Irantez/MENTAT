@@ -1,0 +1,42 @@
+# mentat.config.yml — the per-tenant fast-layer.
+# Engine logic (skills, conventions, time-system) reads tenant values ONLY from here.
+# How to fill: each field is documented inline below; see README.md for the layout.
+# Fill these in when instantiating for a tenant. Leave secrets OUT of this file (pointers only).
+
+identity:
+  name:              Alex        # display name (replaces the operator name in skill prose)
+  working_language:  en          # tree/cockpit language; captures stay verbatim in their own language
+  timezone:          Europe/Lisbon
+
+paths:
+  repo_root:                     # absolute path to THIS tenant's PARA tree (no hardcoded /Users/...)
+
+calendar:
+  mcp_account:                   # Google Calendar MCP account nickname for this tenant
+  default_calendar:  primary
+  creds_ref:                     # POINTER → $MENTAT_SECRETS_DIR (never inline OAuth creds here)
+
+secrets:
+  dir_env_var:       MENTAT_SECRETS_DIR   # per-instance secrets-dir env var (creds live OUTSIDE the repo)
+
+email:
+  from:                          # send-from address (e.g. you@example.com) — used by bin/mentat-send
+  default_signature:             # signature key in tree/3-resources/email-signatures/<key>.md
+
+cadence:
+  deep_wall_weekly_h:   28
+  deep_blocks_per_day:  3
+  block_len:            2h15
+  reset_len:            35m
+  placement_window:     "09:00-18:30"   # SOFT default placement window, fully overridable
+  workdays:             [mon, tue, wed, thu, fri]
+  review_slot:          "mon 10:00-12:00"
+  close_slot:           "fri 15:00"
+
+toggles:
+  calls_count_toward_deep:  false
+  after_call_slot:          rest
+  email_read_enabled:       false   # OFF: gates bin/mentat-read + bin/mentat-act. Reading message
+                                    # bodies sends content to the model; NDA-covered mail needs a
+                                    # commercial + zero-data-retention (ZDR) arrangement first.
+                                    # Triage (metadata only) + send ship safe and stay enabled.

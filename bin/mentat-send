@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""mentat-send — the engine send-email primitive.
+
+A reusable, skill-agnostic way to send mail from the engine with a STANDING human-verification
+gate. The gate is not a terminal approximation of the email — the draft is **staged into the
+operator's real Gmail Drafts folder**, so they preview (and can edit) the exact message natively,
+then approve; on approval the primitive sends *that same Gmail draft* (`drafts().send`), so what
+they saw is byte-for-byte what goes out.
+
+Lifecycle of an outbox item (its `status:` field is the state):
+    pending   skill drafted it; not yet in Gmail
+    staged    pushed to Gmail Drafts (draft_id recorded) — preview/edit natively
+    approved  the operator approved it (they flip the status, or tell the agent to)
+    sent      sent; item archived to outbox/sent/
+
+Mechanism: Gmail API. Auth uses the OAuth client ($MENTAT_SECRETS_DIR/credentials.json) with a
+SEPARATE token ($MENTAT_SECRETS_DIR/token-gmail.json) so other Gmail tiers' tokens are never
+touched. Scope: gmail.compose (the minimal scope that can create a draft AND send it — send-only
+can't stage a draft for native preview).
+
+Identity is config-driven, never hardcoded: the send-from address and the default signature key
+are read from mentat.config.yml (`email.from`, `email.default_signature`). A tenant points
+$MENTAT_SECRETS_DIR / config.email elsewhere and authorizes their own Google account.
+
+Outbox items live under the PARA tree:
+    tree/0-inbox/outbox/<id>.md         drafts (pending → staged → approved → sent)
+    tree/0-inbox/outbox/sent/<id>.md    archived after a successful send
+
+Run:  .venv/bin/python bin/mentat-send auth                  # one-time consent (mints token-gmail.json)
+      .venv/bin/python bin/mentat-send stage <id>            # push draft into Gmail Drafts to preview
+      .venv/bin/python bin/mentat-send list                  # show outbox items + status
+      .venv/bin/python bin/mentat-send send <id>             # send (requires status: approved)
+      .venv/bin/python bin/mentat-send send --all-approved
+"""
+import argparse
+import base64
+import html
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+import yaml
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+
+# compose = create/manage drafts AND send. Needed to stage a draft for native Gmail preview.
+SCOPES = ["https://www.googleapis.com/auth/gmail.compose"]
+
+# This file lives at <clone_root>/bin/, so the clone root is one dir up; the PARA tree is tree/.
+CLONE_ROOT = Path(__file__).resolve().parents[1]
+TREE = CLONE_ROOT / "tree"
+OUTBOX = TREE / "0-inbox" / "outbox"
+SENT = OUTBOX / "sent"
+SIGNATURES = TREE / "3-resources" / "email-signatures"
+CONFIG = CLONE_ROOT / "mentat.config.yml"
+
+
+def load_config():
+    """Read the per-tenant config; the engine never hardcodes a tenant value."""
+    if not CONFIG.exists():
+        raise SystemExit(f"Missing mentat.config.yml at {CONFIG} — cannot resolve send identity.")
+    return yaml.safe_load(CONFIG.read_text()) or {}
+
+
+_email_cfg = (load_config().get("email") or {})
+DEFAULT_FROM = (_email_cfg.get("from") or "").strip()
+DEFAULT_SIGNATURE = (_email_cfg.get("default_signature") or "").strip()
+
+_secrets = os.environ.get("MENTAT_SECRETS_DIR")
+if not _secrets:
+    raise SystemExit("Set MENTAT_SECRETS_DIR to your local secrets dir before running.")
+SECRETS = Path(_secrets).expanduser()
+CREDS = SECRETS / "credentials.json"
+TOKEN = SECRETS / "token-gmail.json"   # separate from other Gmail-tier tokens on purpose
+
+
+def get_service():
+    creds = None
+    # Check the token file's ACTUAL granted scopes (its JSON), not what we'd request — passing
+    # SCOPES to from_authorized_user_file makes creds.scopes echo the request, masking a stale
+    # narrower token (e.g. an older send-only one) and yielding a 403 on first call.
+    if TOKEN.exists():
+        granted = set(json.loads(TOKEN.read_text()).get("scopes") or [])
+        if set(SCOPES).issubset(granted):
+            creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDS.exists():
+                raise SystemExit(f"Missing credentials.json at {CREDS}")
+            flow = InstalledAppFlow.from_client_secrets_file(str(CREDS), SCOPES)
+            creds = flow.run_local_server(port=0)  # opens browser for one-time consent
+        TOKEN.write_text(creds.to_json())
+    return build("gmail", "v1", credentials=creds)
+
+
+def outbox_items():
+    """Outbox draft files only — skip docs like README.md that aren't send items."""
+    return sorted(p for p in OUTBOX.glob("*.md") if p.name.lower() != "readme.md")
+
+
+def parse_item(path):
+    """Split a `---`-fenced frontmatter item into (meta dict, body str).
+
+    Minimal parser (no yaml dep): leading `---`, `key: value` lines, closing `---`,
+    then the body verbatim. Keeps the items dependency-light and greppable.
+    """
+    text = path.read_text()
+    if not text.startswith("---"):
+        raise ValueError(f"{path.name}: missing leading '---' frontmatter fence")
+    _, fm, body = text.split("---", 2)
+    meta = {}
+    for line in fm.strip().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        meta[key.strip()] = val.strip()
+    return meta, body.lstrip("\n")
+
+
+def render_item(meta, body):
+    """Inverse of parse_item — write the item back out, frontmatter + body."""
+    order = ["to", "cc", "from", "subject", "status", "source", "created",
+             "staged", "draft_id", "approved", "sent", "message_id", "thread_id"]
+    keys = order + [k for k in meta if k not in order]
+    lines = ["---"]
+    for k in keys:
+        if meta.get(k):
+            lines.append(f"{k}: {meta[k]}")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n" + body.strip() + "\n"
+
+
+def load_signature(key):
+    """Read a signature entry from the registry (tree/3-resources/email-signatures/<key>.md).
+    `none` → no signature; missing key → hard error (don't silently send unsigned)."""
+    key = (key or DEFAULT_SIGNATURE).strip()
+    if not key:
+        raise SystemExit("No signature configured — set email.default_signature in "
+                         "mentat.config.yml, or 'signature:' on the item ('none' for unsigned).")
+    if key.lower() == "none":
+        return None
+    path = SIGNATURES / f"{key}.md"
+    if not path.exists():
+        raise SystemExit(f"Unknown signature '{key}' — no {path}. See email-signatures/README.md.")
+    meta, _ = parse_item(path)
+    meta["key"] = key
+    return meta
+
+
+# Standard signature delimiter (RFC 3676 / Gmail-style): a "-- " line dividing body from signature.
+SIG_DIVIDER_HTML = "-- <br><br>"
+SIG_DIVIDER_TEXT = "-- \n\n"
+
+
+def _sig_html(sig):
+    if sig.get("html"):
+        return SIG_DIVIDER_HTML + sig["html"]
+    out = (f'<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#111;'
+           f'margin-top:18px">{SIG_DIVIDER_HTML}{html.escape(sig.get("closing",""))}<br>'
+           f'{html.escape(sig.get("identity",""))}')
+    if sig.get("logo"):
+        # High-res source displayed small (supersampled → crisp). Lock size via CSS *and* attrs.
+        # Keep it INLINE on its own line (a <br>, not display:block) so the logo's left edge lines up
+        # with the signature text rather than snapping to the container's left edge.
+        alt = html.escape(sig.get("identity", "") or "logo")
+        out += (f'<br><img src="cid:logo" alt="{alt}" width="96" height="96" '
+                'style="width:96px;height:96px">')
+    return out + "</div>"
+
+
+def _sig_text(sig):
+    if sig.get("html"):
+        return SIG_DIVIDER_TEXT + re.sub(r"<[^>]+>", "", sig["html"]).strip()
+    return f'{SIG_DIVIDER_TEXT}{sig.get("closing","")}\n{sig.get("identity","")}'.rstrip()
+
+
+def build_raw(meta, body):
+    """Build an HTML multipart email (HTML + plain-text fallback) with the chosen signature; the
+    logo is embedded inline (CID) so it always renders. `signature: none` → plain text, no logo."""
+    sig = load_signature(meta.get("signature", DEFAULT_SIGNATURE))
+
+    from_addr = meta.get("from") or DEFAULT_FROM
+    if not from_addr:
+        raise SystemExit("No send-from address — set email.from in mentat.config.yml, or 'from:' "
+                         "on the outbox item.")
+
+    msg = EmailMessage()
+    msg["To"] = meta["to"]
+    if meta.get("cc"):
+        msg["Cc"] = meta["cc"]
+    msg["From"] = from_addr
+    msg["Subject"] = meta["subject"]
+
+    plain = body.strip()
+    inner = (f'<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#111">'
+             f'{html.escape(body.strip()).replace(chr(10), "<br>")}</div>')
+    if sig:
+        plain += "\n\n" + _sig_text(sig)
+        inner += _sig_html(sig)
+    # Wrap everything in one left-aligned table cell so the inline logo shares the exact left edge as
+    # the text — bare <div>s let some clients (Apple Mail) outdent the image to the container edge.
+    body_html = ('<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse">'
+                 f'<tr><td align="left" style="padding:0;text-align:left">{inner}</td></tr></table>')
+
+    msg.set_content(plain)
+    msg.add_alternative(body_html, subtype="html")
+
+    if sig and sig.get("logo"):
+        logo_path = SIGNATURES / "_assets" / sig["logo"]
+        if not logo_path.exists():
+            raise SystemExit(f"Signature '{sig['key']}' logo missing: {logo_path}")
+        msg.get_payload()[1].add_related(  # attach to the HTML part → multipart/related
+            logo_path.read_bytes(), maintype="image", subtype="png", cid="<logo>")
+
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def cmd_stage(args):
+    path = OUTBOX / f"{args.id}.md"
+    if not path.exists():
+        raise SystemExit(f"No outbox item at {path}")
+    meta, body = parse_item(path)
+    if meta.get("status") == "sent":
+        raise SystemExit(f"{args.id}: already sent — nothing to stage.")
+
+    service = get_service()
+    raw = build_raw(meta, body)
+    if meta.get("draft_id"):
+        # Re-stage: update the existing Gmail draft in place so its id/preview link is stable.
+        draft = service.users().drafts().update(
+            userId="me", id=meta["draft_id"], body={"message": {"raw": raw}}).execute()
+    else:
+        draft = service.users().drafts().create(
+            userId="me", body={"message": {"raw": raw}}).execute()
+
+    meta["status"] = "staged"
+    meta["staged"] = _now()
+    meta["draft_id"] = draft["id"]
+    meta["thread_id"] = draft["message"]["threadId"]
+    path.write_text(render_item(meta, body))
+    print(f"✔ staged {args.id} → Gmail Drafts (draft id {draft['id']}).")
+    print("  Open Gmail → Drafts to preview/edit the exact message.")
+    print("  When you're happy, set the item's `status:` to approved, then: mentat-send send "
+          f"{args.id}")
+
+
+def cmd_list(args):
+    items = outbox_items()
+    if not items:
+        print(f"Outbox empty ({OUTBOX}).")
+        return
+    marks = {"pending": "… pending (stage it)", "staged": "◔ staged — review in Gmail",
+             "approved": "✓ READY to send", "sent": "✔ sent"}
+    print(f"Outbox — {OUTBOX}\n")
+    for path in items:
+        meta, _ = parse_item(path)
+        status = meta.get("status", "?")
+        print(f"  [{marks.get(status, status):>22}]  {path.stem}")
+        print(f"  {'':>24}   to: {meta.get('to','?')}  ·  subj: {meta.get('subject','?')}")
+    print("\nFlow: stage → preview in Gmail → set status: approved → send. Only 'approved' sends.")
+
+
+def _send_one(service, path):
+    meta, body = parse_item(path)
+    status = meta.get("status", "pending")
+    if status == "sent":
+        print(f"  skip {path.stem}: already sent ({meta.get('sent')})")
+        return False
+    if status != "approved":
+        print(f"  skip {path.stem}: status='{status}' — not approved (human-verify gate holds)")
+        return False
+
+    if meta.get("draft_id"):
+        # Send the exact draft previewed/edited in Gmail — no drift between preview and send.
+        sent = service.users().drafts().send(userId="me", body={"id": meta["draft_id"]}).execute()
+    else:
+        # Never staged (approved straight from the file) — send the built message directly.
+        sent = service.users().messages().send(
+            userId="me", body={"raw": build_raw(meta, body)}).execute()
+
+    meta["status"] = "sent"
+    meta["sent"] = _now()
+    meta["message_id"] = sent.get("id", "")
+    meta["thread_id"] = sent.get("threadId", meta.get("thread_id", ""))
+    SENT.mkdir(parents=True, exist_ok=True)
+    (SENT / path.name).write_text(render_item(meta, body))
+    path.unlink()  # move out of the active outbox so it can't re-send
+    print(f"  ✔ sent {path.stem} → {meta['to']}  (gmail id {meta['message_id']})")
+    return True
+
+
+def cmd_send(args):
+    if not args.all_approved and not args.id:
+        raise SystemExit("Give an item id, or --all-approved.")
+    if args.all_approved:
+        targets = outbox_items()
+    else:
+        path = OUTBOX / f"{args.id}.md"
+        if not path.exists():
+            raise SystemExit(f"No outbox item at {path}")
+        targets = [path]
+
+    # Authorize lazily: only touch OAuth if there's actually an approved item to send.
+    sendable = any(parse_item(p)[0].get("status") == "approved" for p in targets)
+    service = get_service() if sendable else None
+    n = 0
+    for path in targets:
+        if _send_one(service, path):
+            n += 1
+    print(f"\n{n} sent.")
+
+
+def cmd_auth(args):
+    get_service()
+    print(f"Authorized. Token written to {TOKEN} (scope: gmail.compose).")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Engine send-email primitive (human-verified).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("auth", help="one-time OAuth consent → token-gmail.json").set_defaults(fn=cmd_auth)
+    sub.add_parser("list", help="show outbox items + status").set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("stage", help="push a draft into Gmail Drafts for native preview")
+    s.add_argument("id", help="outbox item id (filename without .md)")
+    s.set_defaults(fn=cmd_stage)
+
+    s = sub.add_parser("send", help="send approved outbox item(s)")
+    s.add_argument("id", nargs="?", help="outbox item id (filename without .md)")
+    s.add_argument("--all-approved", action="store_true", help="send every approved item")
+    s.set_defaults(fn=cmd_send)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
